@@ -20,4 +20,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: jaxe-exe-limiter
-          path: target/x86_64-pc-windows-msvc/release/jaxe.exe
+          path: |
+            target/release/jaxe.exe
+            target/x86_64-pc-windows-msvc/release/jaxe.exe
+          if-no-files-found: error
