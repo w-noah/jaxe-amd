@@ -1,0 +1,23 @@
+name: build-exe
+
+# One-off build for hand testing: produces bin\jaxe.exe with the band limiter.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['ds-*']
+    paths-ignore: ['**.md', 'docs/**']
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup show
+      - name: Compile
+        run: cargo build --release --locked --bin jaxe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jaxe-exe-limiter
+          path: target/x86_64-pc-windows-msvc/release/jaxe.exe

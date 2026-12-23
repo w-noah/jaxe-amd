@@ -31,7 +31,7 @@
 
 #[cfg(windows)]
 use std::sync::Condvar;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
@@ -66,6 +66,99 @@ const RING: usize = 4096;
 /// Most frames kept waiting for the player (~43 ms).
 const BACKLOG: usize = 2048;
 const DEFAULT_GAIN_DB: f32 = 8.0;
+
+/// Whether the pad's band limiter runs. `JAXE_HAPTICS_LIMITER=0` turns it off,
+/// so the plain unfiltered mix can be compared against the filtered one.
+fn limiter_from_env() -> bool {
+    std::env::var("JAXE_HAPTICS_LIMITER").map_or(true, |v| v.trim() != "0")
+}
+
+static LIMIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Whether the band limiter is on, read once from `JAXE_HAPTICS_LIMITER`.
+fn limiter_on() -> bool {
+    *LIMIT.get_or_init(limiter_from_env)
+}
+
+/// Band limiter length: a Kaiser-windowed sinc (beta 5) cut at 1.3 kHz, 385
+/// taps at 48 kHz (4 ms delay). Flat to 1.1 kHz (-1.2 dB at 1.2 kHz) and at
+/// least 53 dB down from 1.5 kHz on. The pad's actuator path resamples to
+/// about 3 kHz, so its Nyquist is 1.5 kHz: anything the title's 48 kHz mix
+/// carries above it would fold back onto the band the pad can play.
+const TAPS: usize = 385;
+const CUTOFF_HZ: f64 = 1_300.0;
+const BETA: f64 = 5.0;
+
+static FILTER: LazyLock<[f32; TAPS]> = LazyLock::new(|| {
+    // The zeroth-order modified Bessel function of the first kind.
+    let i0 = |x: f64| {
+        let (mut sum, mut term, mut k) = (1.0, 1.0, 1.0);
+        while term > 1e-12 * sum {
+            term *= (x / (2.0 * k)).powi(2);
+            sum += term;
+            k += 1.0;
+        }
+        sum
+    };
+    let middle = (TAPS - 1) as f64 / 2.0;
+    let cut = 2.0 * CUTOFF_HZ / f64::from(RATE);
+    let taps: Vec<f64> = (0..TAPS)
+        .map(|n| {
+            let m = n as f64 - middle;
+            let sinc = if m == 0.0 {
+                1.0
+            } else {
+                (std::f64::consts::PI * cut * m).sin() / (std::f64::consts::PI * cut * m)
+            };
+            let r = m / middle;
+            sinc * i0(BETA * (1.0 - r * r).sqrt()) / i0(BETA)
+        })
+        .collect();
+    let sum: f64 = taps.iter().sum();
+    std::array::from_fn(|n| (taps[n] / sum) as f32)
+});
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// One stereo stream's way to the pad: per channel, clamped to -1..1 and
+/// band-limited, so the pad's own resampling has nothing left to fold.
+struct Band {
+    /// Each channel's last [`TAPS`] samples, twice over (a window is then
+    /// one slice, oldest first).
+    history: Box<[[f32; 2 * TAPS]; 2]>,
+    at: usize,
+}
+
+impl Band {
+    fn new() -> Band {
+        Band {
+            history: Box::new([[0.0; 2 * TAPS]; 2]),
+            at: 0,
+        }
+    }
+
+    /// The pad's sample for the next stream frame.
+    fn push(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        for (history, x) in self.history.iter_mut().zip(frame) {
+            let x = if x.is_finite() {
+                x.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            history[self.at] = x;
+            history[self.at + TAPS] = x;
+        }
+        self.at = (self.at + 1) % TAPS;
+        let at = self.at;
+        self.history
+            .each_ref()
+            .map(|history| dot(&history[at..at + TAPS], &FILTER[..]).clamp(-1.0, 1.0))
+    }
+}
+
+static BAND: Mutex<Option<Band>> = Mutex::new(None);
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
@@ -295,7 +388,19 @@ unsafe fn take(group: usize) {
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
         if let Some(ring) = lock().as_mut() {
-            ring.push(left, right);
+            if limiter_on() {
+                let mut band = BAND.lock().unwrap_or_else(|e| e.into_inner());
+                let band = band.get_or_insert_with(Band::new);
+                let mut out = [[0.0f32; FRAME]; 2];
+                for (i, (&l, &r)) in left.iter().zip(right).enumerate() {
+                    let frame = band.push([l, r]);
+                    out[0][i] = frame[0];
+                    out[1][i] = frame[1];
+                }
+                ring.push(&out[0], &out[1]);
+            } else {
+                ring.push(left, right);
+            }
         }
     }
 }
